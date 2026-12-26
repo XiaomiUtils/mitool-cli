@@ -1,4 +1,11 @@
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+option(MITOOL_TEST_WINDOWS_CURL "Require the Windows release TLS and IDN backends" OFF)
+if(MITOOL_TEST_WINDOWS_CURL)
+  add_executable(windows_curl windows_curl.cc)
+  target_link_libraries(windows_curl PRIVATE CURL::libcurl normaliz)
+  add_test(NAME schannel_winidn COMMAND windows_curl)
+endif()
+
 add_executable(fake_adb fake_adb.cc)
 set_target_properties(fake_adb PROPERTIES
   OUTPUT_NAME adb
