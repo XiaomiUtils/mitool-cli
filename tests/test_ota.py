@@ -122,7 +122,7 @@ class Assistant(socketserver.StreamRequestHandler):
             return
         self.server.service = service
         if self.server.fail:
-            self.wfile.write(b"FAILFAIL")
+            self.wfile.write(self.server.fail)
             return
         # The recovery can read blocks in any order, including a partial tail.
         for n in (1, 0):
@@ -265,8 +265,12 @@ class OtaTests(Sandbox):
             assistant.service, f"sideload-host:{len(raw)}:65536:server-token:0".encode()
         )
         self.assertEqual(assistant.received[0] + assistant.received[1], raw)
-        assistant.fail = True
+        assistant.fail = b"FAILFAIL"
         self.assertIn("FAILFAIL", self.cli(*args, error=True))
+        assistant.fail = b"000"
+        self.assertIn("3 of 8 bytes", self.cli(*args, error=True))
+        assistant.fail = b"99999999"
+        self.assertIn("past EOF", self.cli(*args, error=True))
         logs = "".join(p.read_text() for p in (self.root / "logs").glob("*.log"))
         self.assertIn("FAILFAIL", logs)
         self.assertNotIn("server-token", logs)

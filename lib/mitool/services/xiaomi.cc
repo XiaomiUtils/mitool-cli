@@ -2,6 +2,7 @@ module;
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
@@ -49,6 +50,21 @@ constexpr Socket invalidSocket = INVALID_SOCKET;
 using Socket = int;
 constexpr Socket invalidSocket = -1;
 #endif
+
+// A timed socket may return EINTR even with SA_RESTART. Only retry
+// the interrupted system call, never a service request or a flash.
+void socketError(const char *operation) {
+#ifdef _WIN32
+  const auto code = WSAGetLastError();
+  if (code == WSAEINTR)
+    return;
+#else
+  const int code = errno;
+  if (code == EINTR)
+    return;
+#endif
+  throw std::system_error(code, std::system_category(), operation);
+}
 
 unsigned number(std::string_view text, int base = 10) {
   unsigned n{};
@@ -127,8 +143,12 @@ public:
 #endif
       const auto sent =
           send(socket_, data.data(), static_cast<int>(data.size()), flags);
-      if (sent <= 0)
-        throw std::runtime_error("ADB write failed or timed out");
+      if (sent < 0) {
+        socketError("Sending ADB data");
+        continue;
+      }
+      if (!sent)
+        throw std::runtime_error("ADB socket closed while sending data");
       data.remove_prefix(sent);
     }
   }
@@ -137,8 +157,14 @@ public:
     std::string out(length, '\0');
     for (int pos = 0; pos < length;) {
       const auto n = recv(socket_, out.data() + pos, length - pos, 0);
-      if (n <= 0)
-        throw std::runtime_error("ADB closed the connection or timed out");
+      if (n < 0) {
+        socketError("Receiving ADB data");
+        continue;
+      }
+      if (!n)
+        throw std::runtime_error(std::format(
+            "ADB closed the connection after {} of {} bytes while reading {}",
+            pos, length, length == 4 ? "service status" : "a block request"));
       pos += static_cast<int>(n);
     }
     return out;
@@ -157,8 +183,10 @@ public:
     while (text.size() < 512) {
       char c;
       const auto n = recv(socket_, &c, 1, 0);
-      if (n < 0)
-        throw std::runtime_error("Recovery property read timed out");
+      if (n < 0) {
+        socketError("Reading recovery property");
+        continue;
+      }
       if (!n || c == '\0' || c == '\n' || c == '\r')
         break;
       if (c < ' ' || c > '~')
