@@ -1,40 +1,37 @@
 cmake_minimum_required(VERSION 3.30)
-
-project(MiTool-CLI
-  LANGUAGES CXX
-  VERSION 0.0.1
-)
+project(MiTool-CLI VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
-
-set(CACERT_URL "https://curl.se/ca/cacert.pem")
-set(CACERT_FILE "${CMAKE_BINARY_DIR}/bin/cacert.pem")
-
-if(NOT EXISTS "${CACERT_FILE}")
-    message(STATUS "Downloading cacert.pem...")
-    file(DOWNLOAD "${CACERT_URL}" "${CACERT_FILE}"
-        STATUS CACERT_DOWNLOAD_STATUS
-        TIMEOUT 30
-    )
-    list(GET CACERT_DOWNLOAD_STATUS 0 CACERT_DOWNLOAD_STATUS_CODE)
-    if(NOT CACERT_DOWNLOAD_STATUS_CODE EQUAL 0)
-        list(GET CACERT_DOWNLOAD_STATUS 1 CACERT_DOWNLOAD_ERROR)
-        message(FATAL_ERROR "Failed to download cacert.pem: ${CACERT_DOWNLOAD_ERROR}")
-    endif()
-endif()
-
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+if(MSVC)
+  add_compile_options(/utf-8)
+endif()
+
 find_package(OpenSSL REQUIRED)
 find_package(nlohmann_json REQUIRED)
-find_package(CURL REQUIRED)
+find_package(CURL 7.85 REQUIRED)
 find_package(CLI11 REQUIRED)
-find_package(RE2 REQUIRED)
+find_package(LibArchive REQUIRED)
+find_package(libuv CONFIG QUIET)
+if(TARGET libuv::uv_a)
+  set(MITOOL_UV libuv::uv_a)
+elseif(TARGET libuv::uv)
+  set(MITOOL_UV libuv::uv)
+else()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(UV REQUIRED IMPORTED_TARGET libuv)
+  set(MITOOL_UV PkgConfig::UV)
+endif()
 
 add_subdirectory(lib)
 add_subdirectory(app)
+include(CTest)
+if(BUILD_TESTING)
+  add_subdirectory(tests)
+endif()

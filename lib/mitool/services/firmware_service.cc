@@ -1,8 +1,10 @@
 module;
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <expected>
 #include <filesystem>
 #include <format>
@@ -30,14 +32,15 @@ module mitool.services.firmware;
 import mitool.core.error;
 import mitool.core.types;
 import mitool.utils.version_parser;
+import mitool.utils.hash_verifier;
 
 using Json = nlohmann::json;
 
 namespace {
 
 constexpr const char *kMiuiOtaUrl =
-    "http://update.miui.com/updates/miotaV3.php";
-constexpr const char *kCaBundleFile = "cacert.pem";
+    "https://update.miui.com/updates/miotaV3.php";
+constexpr std::size_t kMaxResponseSize = 8 * 1024 * 1024;
 constexpr int kAesBlockSize = 16;
 
 constexpr std::array<unsigned char, 16> kMiuiCryptoKey = {
@@ -241,14 +244,61 @@ private:
   curl_slist *list_ = nullptr;
 };
 
-std::size_t writeToString(void *contents, std::size_t size, std::size_t nmemb,
-                          void *userp) {
-  static_cast<std::string *>(userp)->append(static_cast<char *>(contents),
-                                            size * nmemb);
-  return size * nmemb;
+void configureHttp(CURL *curl) {
+  curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
+  curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+  curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 12L);
+  curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+  const char *bundle = std::getenv("CURL_CA_BUNDLE");
+  if (!bundle || !*bundle) {
+    bundle = std::getenv("SSL_CERT_FILE");
+  }
+  if (bundle && *bundle) {
+    curl_easy_setopt(curl, CURLOPT_CAINFO, bundle);
+  }
+#ifdef _WIN32
+  else {
+    curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS,
+                     static_cast<long>(CURLSSLOPT_NATIVE_CA));
+  }
+#endif
 }
 
-std::size_t writeToStream(void *contents, std::size_t size, std::size_t nmemb,
+Result<void> perform(CURL *curl) {
+  const auto status = curl_easy_perform(curl);
+  long http = 0;
+  curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http);
+  if (status != CURLE_OK && http == 0) {
+    return makeError(ErrorCode::NetworkError, curl_easy_strerror(status));
+  }
+  if (status != CURLE_OK || http != 200) {
+    return makeError(ErrorCode::NetworkError,
+                     std::format("HTTP {}: {}", http,
+                                 status == CURLE_OK
+                                     ? "unexpected status"
+                                     : curl_easy_strerror(status)));
+  }
+  return {};
+}
+
+std::size_t writeToString(char *contents, std::size_t size, std::size_t nmemb,
+                          void *userp) {
+  auto &response = *static_cast<std::string *>(userp);
+  const auto bytes = size * nmemb;
+  if (bytes > kMaxResponseSize - response.size()) {
+    return 0;
+  }
+  try {
+    response.append(contents, bytes);
+    return bytes;
+  } catch (...) {
+    return 0;
+  }
+}
+
+std::size_t writeToStream(char *contents, std::size_t size, std::size_t nmemb,
                           void *userp) {
   auto *stream = static_cast<std::ofstream *>(userp);
   const std::size_t writeSize = size * nmemb;
@@ -262,12 +312,17 @@ int reportProgress(void *clientp, curl_off_t dlTotal, curl_off_t dlNow,
   const auto *callback =
       static_cast<const mitool::services::ProgressCallback *>(clientp);
   if (callback && *callback) {
-    (*callback)(dlNow, dlTotal);
+    try {
+      (*callback)(dlNow, dlTotal);
+    } catch (...) {
+      return 1;
+    }
   }
   return 0;
 }
 
-Result<std::string> requestForUpdate(const std::string &requestData) {
+Result<std::string> requestForUpdate(const std::string &requestData,
+                                     bool validation = false) {
   auto encrypted = aes128cbcEncrypt(requestData);
   if (!encrypted) {
     return std::unexpected(encrypted.error());
@@ -299,8 +354,12 @@ Result<std::string> requestForUpdate(const std::string &requestData) {
   headers.append("Content-Type: application/x-www-form-urlencoded");
 
   std::string response;
+  configureHttp(curl.get());
+  curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, 35L);
   curl_easy_setopt(curl.get(), CURLOPT_URL, kMiuiOtaUrl);
-  curl_easy_setopt(curl.get(), CURLOPT_USERAGENT, "MiTunes_UserAgent_v3");
+  curl_easy_setopt(curl.get(), CURLOPT_USERAGENT,
+                   validation ? "MiTunes_UserAgent_v3.0"
+                              : "MiTunes_UserAgent_v3");
   curl_easy_setopt(curl.get(), CURLOPT_POST, 1L);
   curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, postData.c_str());
   curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE,
@@ -309,11 +368,8 @@ Result<std::string> requestForUpdate(const std::string &requestData) {
   curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, writeToString);
   curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &response);
 
-  const CURLcode status = curl_easy_perform(curl.get());
-  if (status != CURLE_OK) {
-    return makeError(
-        ErrorCode::NetworkError,
-        std::format("OTA request failed: {}", curl_easy_strerror(status)));
+  if (auto result = perform(curl.get()); !result) {
+    return std::unexpected(result.error());
   }
 
   if (response.empty()) {
@@ -321,57 +377,100 @@ Result<std::string> requestForUpdate(const std::string &requestData) {
                      "The OTA server returned an empty response");
   }
 
+  while (!response.empty() &&
+         std::string_view(" \t\r\n").contains(response.back())) {
+    response.pop_back();
+  }
+  if (response.contains('%')) {
+    int length = 0;
+    CurlString raw(curl_easy_unescape(curl.get(), response.data(),
+                                      static_cast<int>(response.size()),
+                                      &length),
+                   &curl_free);
+    if (!raw)
+      return makeError(ErrorCode::ParseError, "Invalid OTA encoding");
+    response.assign(raw.get(), length);
+  }
   const auto decoded = base64Decode(response);
   if (!decoded) {
     return std::unexpected(decoded.error());
   }
+  if (decoded->empty() || decoded->size() % kAesBlockSize != 0) {
+    return makeError(ErrorCode::ParseError, "Invalid OTA response");
+  }
   return aes128cbcDecrypt(*decoded);
 }
 
+bool isComponent(std::string_view value) {
+  constexpr std::string_view allowed =
+      "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-";
+  return !value.empty() && value.size() <= 255 && !value.starts_with('.') &&
+         value.find_first_not_of(allowed) == std::string_view::npos;
+}
+
 Result<void>
-downloadToFile(const std::string &url, const std::filesystem::path &path,
-               const mitool::services::ProgressCallback &onProgress) {
+downloadToFile(const std::string &url, const std::filesystem::path &target,
+               std::string_view md5,
+               const mitool::services::ProgressCallback &progress) {
   const CurlHandle curl(curl_easy_init(), &curl_easy_cleanup);
   if (!curl) {
     return makeError(ErrorCode::NetworkError,
                      "Failed to initialise curl handle");
   }
-
-  // First attempt with system certificates, second with cacert.pem.
-  CURLcode status = CURLE_OK;
-  for (const bool useCaBundle : {false, true}) {
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    if (!output.is_open()) {
-      return makeError(
-          ErrorCode::IoError,
-          std::format("Cannot open '{}' for writing", path.string()));
-    }
-
-    curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, writeToStream);
-    curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &output);
-    curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
-    curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, reportProgress);
-    curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &onProgress);
-    curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 1L);
-    if (useCaBundle) {
-      curl_easy_setopt(curl.get(), CURLOPT_CAINFO, kCaBundleFile);
-    }
-
-    status = curl_easy_perform(curl.get());
-    output.close();
-    if (status == CURLE_OK) {
-      if (output.fail()) {
-        return makeError(ErrorCode::IoError,
-                         std::format("Failed to write '{}'", path.string()));
+  auto partial = target;
+  partial += ".part";
+  struct Cleanup {
+    std::filesystem::path path;
+    ~Cleanup() {
+      if (!path.empty()) {
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
       }
-      return {};
+    }
+  } cleanup;
+  // Exclusive creation keeps concurrent downloads and stale files intact.
+  std::ofstream output(partial, std::ios::binary | std::ios::noreplace);
+  if (!output) {
+    return makeError(
+        ErrorCode::IoError,
+        "Cannot create .part file. Check permissions and existing downloads.");
+  }
+  cleanup.path = partial;
+  configureHttp(curl.get());
+  curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+  curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, writeToStream);
+  curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &output);
+  curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
+  curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, reportProgress);
+  curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &progress);
+  curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_LIMIT, 1L);
+  curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_TIME, 45L);
+  const auto result = perform(curl.get());
+  output.close();
+  if (output.fail()) {
+    return makeError(ErrorCode::IoError, "Cannot write firmware file");
+  }
+  if (!result) {
+    return result;
+  }
+  if (!md5.empty()) {
+    if (auto verified = mitool::utils::verifyMd5(partial, md5); !verified) {
+      return verified;
     }
   }
-
-  return makeError(ErrorCode::NetworkError,
-                   std::format("Failed to download {}: {}", url,
-                               curl_easy_strerror(status)));
+  std::error_code ec;
+  if (std::filesystem::exists(target, ec) || ec) {
+    return makeError(ErrorCode::IoError,
+                     "Cannot replace existing firmware file");
+  }
+  std::filesystem::rename(partial, target, ec);
+  if (ec) {
+    return makeError(ErrorCode::IoError,
+                     "Cannot finalize download: " + ec.message());
+  }
+  cleanup.path.clear();
+  return {};
 }
 
 // ---------------------------------------------------------------------------
@@ -390,6 +489,9 @@ std::string safeGet(const Json *object, const char *key) {
   const Json *value = findChild(object, key);
   if (value != nullptr && value->is_string()) {
     return value->get<std::string>();
+  }
+  if (value && value->is_number()) {
+    return value->dump();
   }
   return "N/A";
 }
@@ -456,9 +558,8 @@ namespace mitool::services {
 
 core::Result<core::UpdateInfo> findLatestUpdate(std::string_view device,
                                                 std::string_view osVersion) {
-  if (device.empty()) {
-    return makeError(ErrorCode::InvalidArgument,
-                     "Device codename must not be empty");
+  if (!isComponent(device) || device.size() > 64) {
+    return makeError(ErrorCode::InvalidArgument, "Invalid device codename");
   }
 
   const auto version = utils::parseVersion(osVersion);
@@ -467,7 +568,9 @@ core::Result<core::UpdateInfo> findLatestUpdate(std::string_view device,
   }
 
   Json request = kRequestTemplate;
-  request["d"] = std::string(device) + version->region_full;
+  request["d"] = device.ends_with(version->region_full)
+                     ? std::string(device)
+                     : std::string(device) + version->region_full;
   request["c"] = version->android_v;
   request["bv"] = detectRequestBv(*version);
   request["v"] = version->full_ver;
@@ -480,33 +583,200 @@ core::Result<core::UpdateInfo> findLatestUpdate(std::string_view device,
   return parseUpdateInfo(*response);
 }
 
+std::vector<std::string> downloadUrls(const core::UpdateInfo &info) {
+  std::vector<std::string> urls;
+  // Xiaomi puts expiring query parameters in LatestRom.filename. Preserve
+  // those bytes on the wire, but validate the path independently.
+  const std::string_view remote(info.file_name);
+  const auto name = remote.substr(0, remote.find('?'));
+  const auto query = remote.substr(name.size());
+  if (!isComponent(info.latest_rom) || !isComponent(name) ||
+      query.size() > 4096 ||
+      query.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                              "abcdefghijklmnopqrstuvwxyz?&=._~%+-/") !=
+          std::string_view::npos) {
+    return urls;
+  }
+  for (auto mirror : info.mirror_list) {
+    if (mirror.starts_with("http://")) {
+      mirror.insert(4, "s");
+    }
+    while (mirror.ends_with('/')) {
+      mirror.pop_back();
+    }
+    if (!mirror.starts_with("https://") || mirror.size() > 2048 ||
+        mirror.find_first_of("?#@\\ \t\n\r") != std::string::npos ||
+        mirror.contains('\0')) {
+      continue;
+    }
+    auto url = std::format("{}/{}/{}", mirror, info.latest_rom, info.file_name);
+    if (std::ranges::find(urls, url) == urls.end()) {
+      urls.push_back(std::move(url));
+      if (urls.size() == 16) {
+        break;
+      }
+    }
+  }
+  return urls;
+}
+
 core::Result<std::filesystem::path>
 downloadFirmware(const core::UpdateInfo &info,
                  const std::filesystem::path &directory,
                  const ProgressCallback &onProgress) {
-  if (info.mirror_list.empty()) {
-    return makeError(ErrorCode::NoUpdateFound,
-                     "The update info contains no download mirrors");
+  if (!isComponent(info.device) || !isComponent(info.latest_rom) ||
+      !utils::isMd5(info.md5)) {
+    return makeError(ErrorCode::ParseError,
+                     "Invalid OTA device, version or MD5");
   }
-
-  std::error_code errorCode;
-  std::filesystem::create_directories(directory, errorCode);
-  if (errorCode) {
-    return makeError(ErrorCode::IoError,
-                     std::format("Cannot create directory '{}': {}",
-                                 directory.string(), errorCode.message()));
-  }
-
-  const std::string url = std::format("{}/{}/{}", info.mirror_list.front(),
-                                      info.latest_rom, info.file_name);
-  const std::filesystem::path target =
+  const auto target =
       directory / std::format("{}_{}.zip", info.device, info.latest_rom);
-
-  const auto downloaded = downloadToFile(url, target, onProgress);
-  if (!downloaded) {
-    return std::unexpected(downloaded.error());
+  std::error_code ec;
+  if (std::filesystem::exists(target, ec)) {
+    if (!std::filesystem::is_regular_file(target, ec)) {
+      return makeError(ErrorCode::IoError,
+                       "Download target is not a regular file");
+    }
+    if (auto check = utils::verifyMd5(target, info.md5); !check) {
+      return std::unexpected(check.error());
+    }
+    return target;
   }
-  return target;
+  if (ec) {
+    return makeError(ErrorCode::IoError, ec.message());
+  }
+  const auto urls = downloadUrls(info);
+  if (urls.empty()) {
+    return makeError(ErrorCode::NoUpdateFound,
+                     "No usable HTTPS download mirrors");
+  }
+  std::filesystem::create_directories(directory, ec);
+  if (ec) {
+    return makeError(ErrorCode::IoError,
+                     "Cannot create output directory: " + ec.message());
+  }
+
+  core::Error lastError{};
+  for (const auto &url : urls) {
+    const auto result = downloadToFile(url, target, info.md5, onProgress);
+    if (result) {
+      return target;
+    }
+    lastError = result.error();
+    if (lastError.code != ErrorCode::NetworkError &&
+        lastError.code != ErrorCode::HashMismatch) {
+      return std::unexpected(lastError);
+    }
+  }
+  return makeError(lastError.code,
+                   std::format("All {} mirror(s) failed. Last error: {}",
+                               urls.size(), lastError.message));
+}
+
+core::Result<void> downloadAsset(const std::string &url,
+                                 const std::filesystem::path &target,
+                                 const ProgressCallback &onProgress) {
+  std::error_code ec;
+  std::filesystem::create_directories(target.parent_path(), ec);
+  if (ec)
+    return makeError(ErrorCode::IoError,
+                     "Cannot create download directory: " + ec.message());
+  if (std::filesystem::exists(target, ec) || ec) {
+    return makeError(ErrorCode::IoError,
+                     "Download target already exists. Use the local file or "
+                     "choose another output directory.");
+  }
+  return downloadToFile(url, target, {}, onProgress);
+}
+
+core::Result<std::vector<FastbootRom>> fastbootCatalog() {
+  const CurlHandle curl(curl_easy_init(), &curl_easy_cleanup);
+  if (!curl)
+    return makeError(ErrorCode::NetworkError, "Cannot initialize HTTPS");
+  std::string response;
+  configureHttp(curl.get());
+  curl_easy_setopt(
+      curl.get(), CURLOPT_URL,
+      "https://sgp-api.buy.mi.com/bbs/api/global/phone/getlinepackagelist");
+  curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, 35L);
+  curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, writeToString);
+  curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &response);
+  if (auto result = perform(curl.get()); !result)
+    return std::unexpected(result.error());
+
+  const auto data = Json::parse(response, nullptr, false);
+  const auto *items = findChild(&data, "data");
+  if (!items || !items->is_array() || safeGet(&data, "code") != "0") {
+    return makeError(ErrorCode::ParseError,
+                     "Invalid Xiaomi Fastboot catalogue");
+  }
+  std::vector<FastbootRom> roms;
+  for (const auto &row : *items) {
+    auto url = safeGet(&row, "package_url");
+    if (url.starts_with("http://"))
+      url.insert(4, "s");
+    if (!url.starts_with("https://") || url.contains('\0') ||
+        url.find_first_of("\r\n\t #@\\") != std::string::npos)
+      continue;
+    const auto host = url.substr(8, url.find('/', 8) - 8);
+    if (!host.ends_with(".miui.com") && !host.ends_with(".mi.com"))
+      continue;
+    const auto path = url.substr(0, url.find('?'));
+    auto file = path.substr(path.rfind('/') + 1);
+    auto id = safeGet(&row, "id");
+    if (!isComponent(file) ||
+        (!file.ends_with(".tgz") && !file.ends_with(".tar.gz")) || id.empty() ||
+        id.find_first_not_of("0123456789") != std::string::npos)
+      continue;
+    auto name = safeGet(&row, "package_name");
+    if (name.starts_with("★"))
+      name.erase(0, std::string_view("★").size());
+    if (auto end = name.find("Fastboot File Download");
+        end != std::string::npos)
+      name.resize(end);
+    name.erase(0, name.find_first_not_of(" "));
+    name.erase(name.find_last_not_of(" ") + 1);
+    roms.push_back({id, name, safeGet(&row, "key"), file, url});
+  }
+  if (roms.empty())
+    return makeError(ErrorCode::NoUpdateFound,
+                     "No usable Xiaomi Fastboot packages");
+  return roms;
+}
+
+core::Result<std::string> requestValidation(const RecoveryIdentity &phone,
+                                            const std::string &md5) {
+  const Json request = {{"d", phone.device},
+                        {"v", phone.version},
+                        {"c", phone.codebase},
+                        {"b", phone.branch},
+                        {"sn", phone.sn},
+                        {"r", phone.region},
+                        {"l", phone.language},
+                        {"f", "1"},
+                        {"id", ""},
+                        {"options", {{"zone", phone.zone}}},
+                        {"pkg", md5}};
+  auto response = requestForUpdate(request.dump(), true);
+  if (!response)
+    return std::unexpected(response.error());
+  const auto data = Json::parse(*response, nullptr, false);
+  const auto *rom = findChild(&data, "PkgRom");
+  const auto *field = findChild(rom, "Validate");
+  if (!field || !field->is_string()) {
+    return makeError(
+        ErrorCode::NoResponse,
+        "Xiaomi did not authorize this ROM (missing PkgRom.Validate)");
+  }
+  const auto value = field->get<std::string>();
+  if (value.empty() || value == "0" || value.size() > 4000 ||
+      !std::ranges::all_of(value, [](unsigned char ch) {
+        return ch > 32 && ch < 127 && ch != ':';
+      })) {
+    return makeError(ErrorCode::ParseError,
+                     "Xiaomi returned invalid package authorization");
+  }
+  return value;
 }
 
 } // namespace mitool::services

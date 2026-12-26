@@ -1,107 +1,35 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <format>
 #include <memory>
 #include <print>
+#include <stdexcept>
 #include <string>
 
+#include "options.h"
+#include "progress.h"
 #include <CLI/CLI.hpp>
+#include <nlohmann/json.hpp>
 
 import mitool.core.error;
 import mitool.core.types;
 import mitool.services.firmware;
+import mitool.services.adb;
 
 namespace {
-
-constexpr const char *kDownloadDirectory = "rom_downloads";
-constexpr int kProgressBarWidth = 20;
-constexpr double kProgressUpdateIntervalSec = 0.1;
 
 struct FindOptions {
   std::string device;
   std::string os_version;
+  std::string serial;
+  std::string directory = "rom_downloads";
+  bool connected = false;
   bool download = false;
-};
-
-[[noreturn]] void exitWithError(const mitool::core::Error &error) {
-  std::println(stderr, "[ERROR] {}", error.message);
-  std::exit(1);
-}
-
-std::string humanSize(std::int64_t bytes) {
-  constexpr std::int64_t kilobyte = 1024;
-  constexpr std::int64_t megabyte = kilobyte * 1024;
-  constexpr std::int64_t gigabyte = megabyte * 1024;
-
-  if (bytes >= gigabyte) {
-    return std::format("{:.2f} Gb", static_cast<double>(bytes) / gigabyte);
-  }
-  if (bytes >= megabyte) {
-    return std::format("{:.1f} Mb", static_cast<double>(bytes) / megabyte);
-  }
-  if (bytes >= kilobyte) {
-    return std::format("{:.1f} Kb", static_cast<double>(bytes) / kilobyte);
-  }
-  return std::format("{} b", bytes);
-}
-
-class ProgressPrinter {
-public:
-  void update(std::int64_t downloaded, std::int64_t total) {
-    using Clock = std::chrono::steady_clock;
-    const auto now = Clock::now();
-
-    if (std::chrono::duration<double>(now - last_update_).count() <
-            kProgressUpdateIntervalSec &&
-        downloaded < total) {
-      return;
-    }
-    last_update_ = now;
-
-    const int percent =
-        total > 0 ? static_cast<int>((downloaded * 100) / total) : 0;
-
-    const double elapsed =
-        std::chrono::duration<double>(now - start_time_).count();
-    const double speedMbps = elapsed > 0 ? static_cast<double>(downloaded) /
-                                               elapsed / (1024.0 * 1024.0)
-                                         : 0.0;
-
-    int filled = 0;
-    if (total > 0) {
-      filled = static_cast<int>(std::round(static_cast<double>(downloaded) /
-                                           static_cast<double>(total) *
-                                           kProgressBarWidth));
-    }
-    filled = std::min(filled, kProgressBarWidth);
-
-    std::string bar = "[";
-    for (int i = 0; i < kProgressBarWidth; ++i) {
-      if (i < filled - 1) {
-        bar += '=';
-      } else if (i == filled - 1) {
-        bar += '>';
-      } else {
-        bar += ' ';
-      }
-    }
-    bar += ']';
-
-    std::print("\r{} {:>3}% {:>5.1f} mb/s ({} / {})\033[K", bar, percent,
-               speedMbps, humanSize(downloaded), humanSize(total));
-    std::fflush(stdout);
-  }
-
-private:
-  std::chrono::steady_clock::time_point start_time_{
-      std::chrono::steady_clock::now()};
-  std::chrono::steady_clock::time_point last_update_{};
+  bool json = false;
 };
 
 void printUpdateInfo(const mitool::core::UpdateInfo &info) {
@@ -110,7 +38,7 @@ void printUpdateInfo(const mitool::core::UpdateInfo &info) {
 
   std::println(
       "┌─────────────────────────────────────────────────────────────────");
-  std::println("│  MIUI OTA — Update Information");
+  std::println("│  Xiaomi OTA — Update Information");
   std::println("{}", separator);
   std::println("│  Device          :  {}", info.device);
   std::println("│  Current ROM     :  {}", info.current_rom);
@@ -128,37 +56,63 @@ void printUpdateInfo(const mitool::core::UpdateInfo &info) {
       "└─────────────────────────────────────────────────────────────────");
 }
 
-void downloadUpdate(const mitool::core::UpdateInfo &info) {
-  ProgressPrinter progress;
+std::string downloadUpdate(const mitool::core::UpdateInfo &info,
+                           const FindOptions &options) {
+  mitool::app::ProgressPrinter progress;
   const auto downloaded = mitool::services::downloadFirmware(
-      info, kDownloadDirectory,
-      [&progress](std::int64_t now, std::int64_t total) {
-        progress.update(now, total);
+      info, mitool::app::fromUtf8(options.directory),
+      [&](std::int64_t now, std::int64_t total) {
+        if (!options.json) {
+          progress.update(now, total);
+        }
       });
-
-  std::println("");
   if (!downloaded) {
-    exitWithError(downloaded.error());
+    throw std::runtime_error(downloaded.error().message);
   }
-  std::println("[INFO] Successfully downloaded the file to {}",
-               downloaded->string());
+  return mitool::app::toUtf8(*downloaded);
 }
 
 void runFind(FindOptions options) {
-  std::ranges::transform(options.os_version, options.os_version.begin(),
-                         [](unsigned char ch) { return std::toupper(ch); });
+  if (options.connected) {
+    const auto build = mitool::services::readDeviceBuild(options.serial);
+    if (!build) {
+      throw std::runtime_error(build.error().message);
+    }
+    options.device = build->device;
+    options.os_version = build->version;
+  } else if (options.device.empty() || options.os_version.empty()) {
+    throw CLI::ValidationError(
+        "find", "Specify --device and --os-version, or --connected");
+  }
   std::ranges::transform(options.device, options.device.begin(),
                          [](unsigned char ch) { return std::tolower(ch); });
-
   const auto info =
       mitool::services::findLatestUpdate(options.device, options.os_version);
   if (!info) {
-    exitWithError(info.error());
+    throw std::runtime_error(info.error().message);
   }
-  printUpdateInfo(*info);
-
-  if (options.download) {
-    downloadUpdate(*info);
+  if (!options.json) {
+    printUpdateInfo(*info);
+  }
+  const auto path = options.download ? downloadUpdate(*info, options) : "";
+  if (options.json) {
+    nlohmann::json result = {
+        {"device", info->device},
+        {"current_rom", info->current_rom},
+        {"latest_rom", info->latest_rom},
+        {"android_version", info->android_ver},
+        {"file_size", info->file_size},
+        {"applicable_from", info->applicable_from},
+        {"md5", info->md5},
+        {"file_name", info->file_name.substr(0, info->file_name.find('?'))},
+        {"changelog", info->changelog},
+        {"urls", mitool::services::downloadUrls(*info)}};
+    if (options.download) {
+      result["path"] = path;
+    }
+    std::println("{}", result.dump(2));
+  } else if (options.download) {
+    std::println("[INFO] Verified firmware: {}", path);
   }
 }
 
@@ -167,23 +121,30 @@ void runFind(FindOptions options) {
 namespace mitool::app {
 
 void registerFindCommand(CLI::App &app) {
-  auto *findCmd = app.add_subcommand(
-      "find", "Find the latest available firmware update for a device");
-
+  auto *cmd =
+      app.add_subcommand("find", "Find the latest available OTA update");
   auto options = std::make_shared<FindOptions>();
-
-  findCmd
-      ->add_option("--os-version", options->os_version,
-                   "Specify the OS version currently installed on the device")
-      ->required();
-  findCmd
-      ->add_option("--device", options->device, "Specify the device codename")
-      ->required();
-  findCmd->add_flag("--download", options->download,
-                    "Download the latest firmware update for the specified "
-                    "device");
-
-  findCmd->callback([options]() { runFind(*options); });
+  auto *device = cmd->add_option("--device", options->device, "Device codename")
+                     ->check(nonEmpty);
+  auto *version = cmd->add_option("--os-version", options->os_version,
+                                  "Installed OS version")
+                      ->check(nonEmpty);
+  auto *connected = cmd->add_flag("--connected", options->connected,
+                                  "Read codename and version via ADB")
+                        ->excludes(device)
+                        ->excludes(version);
+  cmd->add_option("--serial", options->serial, "Select a connected ADB device")
+      ->needs(connected)
+      ->check(nonEmpty);
+  auto *download = cmd->add_flag("--download", options->download,
+                                 "Download and verify the update");
+  cmd->add_option("-o,--output-dir", options->directory,
+                  "Destination (default: rom_downloads)")
+      ->needs(download)
+      ->check(nonEmpty);
+  cmd->add_flag("--json", options->json,
+                "Print machine-readable metadata and HTTPS links");
+  cmd->callback([options]() { runFind(*options); });
 }
 
 } // namespace mitool::app
