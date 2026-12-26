@@ -1,0 +1,7 @@
+# Overlay for MSVC. ConanCenter's libcurl recipe only exposes GNU libidn2.
+[options]
+libcurl/*:with_libidn=False
+
+[conf]
+libcurl/*:tools.cmake.cmaketoolchain:extra_variables={"USE_WIN32_IDN": {"value": "ON", "cache": True, "type": "BOOL"}}
+libcurl/*:tools.info.package_id:confs=["tools.cmake.cmaketoolchain:extra_variables"]

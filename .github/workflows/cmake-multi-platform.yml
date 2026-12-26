@@ -29,6 +29,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       CONAN_SETTINGS: -s compiler.cppstd=23 ${{ matrix.cc == 'clang-19' && '-s compiler.libcxx=libc++' || '' }}
+      CURL_PROFILE: ${{ matrix.cc == 'cl' && '-pr:h default -pr:h ./profiles/winidn' || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -60,7 +61,8 @@ jobs:
           PREFIX: conan-v1-${{ matrix.os }}-${{ runner.arch }}-${{ matrix.cc }}-${{ hashFiles('conan-version.txt', 'conan-profile.json') }}-
         with:
           path: conan-packages.tgz
-          key: ${{ env.PREFIX }}${{ hashFiles('conanfile.py', 'conan.lock') }}
+          # A curl-only profile change can reuse the rest of the toolchain cache.
+          key: ${{ env.PREFIX }}${{ hashFiles('conanfile.py', 'conan.lock', 'profiles/winidn') }}
           restore-keys: ${{ env.PREFIX }}
       - name: Import cached packages
         if: steps.conan-cache.outputs.cache-matched-key != ''
@@ -69,7 +71,7 @@ jobs:
         env:
           CC: ${{ matrix.cc }}
           CXX: ${{ matrix.cxx }}
-        run: conan install . -of=build --build=missing ${{ env.CONAN_SETTINGS }}
+        run: conan install . -of=build --build=missing ${{ env.CONAN_SETTINGS }} ${{ env.CURL_PROFILE }}
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja
@@ -77,6 +79,7 @@ jobs:
           "-DCMAKE_TOOLCHAIN_FILE=conan_toolchain.cmake"
           -DCMAKE_BUILD_TYPE=Release
           -DBUILD_TESTING=ON
+          -DMITOOL_TEST_WINDOWS_CURL=${{ matrix.cc == 'cl' && 'ON' || 'OFF' }}
       - name: Build
         run: cmake --build build --parallel 3
       - name: Test
@@ -86,7 +89,7 @@ jobs:
       - name: Export tested Conan packages
         if: steps.conan-cache.outputs.cache-hit != 'true'
         run: |
-          conan graph info . ${{ env.CONAN_SETTINGS }} --no-remote --format json --out-file conan-graph.json
+          conan graph info . ${{ env.CONAN_SETTINGS }} ${{ env.CURL_PROFILE }} --no-remote --format json --out-file conan-graph.json
           conan list --graph conan-graph.json --format json --out-file conan-packages.json
           conan cache save --list conan-packages.json --no-source --file conan-packages.tgz
       - name: Save Conan package archive

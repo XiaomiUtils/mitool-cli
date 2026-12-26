@@ -58,8 +58,11 @@ A matching existing ZIP is reused. An existing mismatched file is left intact.
 A forced interruption can leave a `.part` file. Check for an active transfer
 before moving a leftover file out of the way.
 
-TLS verification uses libcurl's default trust store or the native Windows
-store. Set `CURL_CA_BUNDLE` or `SSL_CERT_FILE` to a trusted PEM bundle if needed.
+Windows releases use Schannel and the Windows certificate store for HTTPS,
+and WinIDN for internationalized domain names. No separate CA bundle is
+required. Other platforms use libcurl's default trust store. To supply a
+custom PEM bundle, set `CURL_CA_BUNDLE` or `SSL_CERT_FILE` (in that order).
+OpenSSL Crypto is still used for Xiaomi OTA messages and file checksums.
 
 ### Select a Fastboot ROM
 
@@ -162,8 +165,27 @@ If you have multiple compilers, set `CC` and `CXX` before detecting the profile.
 ```sh
 python -m pip install "conan>=2,<3" "cmake>=3.30" ninja
 conan profile detect
+```
+
+For the Windows release configuration, layer the WinIDN profile over your
+MSVC profile. Add `-DMITOOL_TEST_WINDOWS_CURL=ON` to the CMake configure
+command below to check both native backends with CTest.
+
+```powershell
+conan install . -of=build --build=missing -s compiler.cppstd=23 -pr:h default -pr:h ./profiles/winidn
+```
+
+On other platforms, use the standard install command. On Windows without
+the MSVC overlay this selects Schannel and GNU libidn2.
+
+```sh
 conan install . -of=build --build=missing -s compiler.cppstd=23
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=conan_toolchain.cmake
+```
+
+Then configure, build and test on either platform.
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=conan_toolchain.cmake"
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```

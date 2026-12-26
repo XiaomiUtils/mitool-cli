@@ -14,7 +14,16 @@ class MitoolCliConan(ConanFile):
         self.requires("nlohmann_json/3.12.0")
         self.requires("libarchive/3.8.7")
         self.requires("cli11/2.7.2")
-        self.requires("libcurl/8.20.0")
+        curl_options = {}
+        if self.settings.os == "Windows":
+            # The MSVC profile selects WinIDN. Plain Conan installs use libidn2.
+            curl_options = {
+                "with_ssl": "schannel",
+                "with_libidn": True,
+                "with_ca_bundle": False,
+                "with_ca_path": False,
+            }
+        self.requires("libcurl/8.20.0", options=curl_options)
         self.requires("libuv/1.53.0")
 
     def generate(self):

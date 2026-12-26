@@ -61,12 +61,18 @@ class Fixture(BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.end_headers()
-        with self.server.tls.wrap_socket(self.connection, server_side=True) as tls:
-            self.connection = tls
-            self.rfile = tls.makefile("rb")
-            self.wfile = tls.makefile("wb", buffering=0)
-            self.handle_one_request()
-            self.close_connection = True
+        self.server.tls_attempted = True
+        try:
+            with self.server.tls.wrap_socket(self.connection, server_side=True) as tls:
+                self.connection = tls
+                self.rfile = tls.makefile("rb")
+                self.wfile = tls.makefile("wb", buffering=0)
+                self.handle_one_request()
+        except (ssl.SSLError, ConnectionError):
+            # A client rejecting the certificate can abort before the first GET.
+            if not self.server.expect_rejection:
+                raise
+        self.close_connection = True
 
     def reply(self, body, status=200):
         self.send_response(status)
@@ -164,6 +170,8 @@ class OtaTests(Sandbox):
         self.addCleanup(self.server.server_close)
         self.server.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.server.tls.load_cert_chain(cert, key)
+        self.server.tls_attempted = False
+        self.server.expect_rejection = False
         self.server.hits = []
         self.server.ota = {
             "LatestRom": {
@@ -200,6 +208,16 @@ class OtaTests(Sandbox):
             "dir with space",
         )
         self.target = self.root / "dir with space" / f"xun_global_{VERSION}.zip"
+
+    def test_default_trust_rejects_self_signed_certificate(self):
+        self.env.pop("CURL_CA_BUNDLE")
+        self.env.pop("SSL_CERT_FILE", None)
+        self.server.expect_rejection = True
+        self.server.catalog = {"code": 0, "data": []}
+        error = self.cli("fastboot", "--json", error=True)
+        self.assertRegex(error, "(?i)certificate|SSL|TLS")
+        self.assertTrue(self.server.tls_attempted)
+        self.assertFalse(self.server.hits)
 
     def test_catalogue_and_download(self):
         self.server.catalog = {

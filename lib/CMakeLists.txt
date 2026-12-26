@@ -39,5 +39,6 @@ target_compile_features(mitool_lib PUBLIC cxx_std_23)
 
 if(WIN32)
   target_compile_definitions(mitool_lib PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-  target_link_libraries(mitool_lib PRIVATE ws2_32)
+  # ConanCenter does not propagate WinIDN's IdnToAscii/IdnToUnicode library.
+  target_link_libraries(mitool_lib PRIVATE ws2_32 normaliz)
 endif()
