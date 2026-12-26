@@ -16,6 +16,8 @@ enum class ErrorCode {
   CryptoError,
   IoError,
   HashMismatch,
+  DeviceError,
+  InvalidPackage,
   NotImplemented,
 };
 

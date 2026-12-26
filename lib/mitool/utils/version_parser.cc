@@ -1,12 +1,13 @@
 module;
 
+#include <algorithm>
+#include <charconv>
 #include <expected>
 #include <format>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
-
-#include <re2/re2.h>
 
 module mitool.utils.version_parser;
 
@@ -15,97 +16,100 @@ import mitool.core.types;
 
 namespace {
 
-double detectAndroidVersion(const char letter) {
-  switch (letter) {
-  case 'X':
-    return 17.0;
-  case 'W':
-    return 16.0;
-  case 'V':
-    return 15.0;
-  case 'U':
-    return 14.0;
-  case 'T':
-    return 13.0;
-  case 'S':
-    return 12.0;
-  case 'R':
-    return 11.0;
-  case 'Q':
-    return 10.0;
-  case 'P':
-    return 9.0;
-  case 'O':
-    return 8.0;
-  case 'N':
-    return 7.0;
-  case 'M':
-    return 6.0;
-  default:
-    return 0.0;
+// Consume exactly one decimal component and the following dot.
+bool takeNumber(std::string_view &text, int &value) {
+  if (text.empty() || text.front() < '0' || text.front() > '9') {
+    return false;
   }
+  const auto end = text.data() + text.size();
+  const auto [next, ec] = std::from_chars(text.data(), end, value);
+  if (ec != std::errc{} || next == end || *next != '.') {
+    return false;
+  }
+  text.remove_prefix(next - text.data() + 1);
+  return true;
 }
 
-std::string detectRegion(std::string_view region) {
-  static const std::unordered_map<std::string_view, std::string> regionMap = {
-      {"MI", "_global"},    {"EU", "_eea_global"}, {"RU", "_ru_global"},
-      {"TW", "_tw_global"}, {"ID", "_id_global"},  {"IN", "_in_global"},
-      {"CN", ""},
-  };
-
-  const auto it = regionMap.find(region);
-  return it != regionMap.end() ? it->second : "";
-}
-
-std::string detectBv(std::string_view osName, int osVer) {
-  if (osName == "OS") {
-    return (osVer == 1) ? "MIUI-V" : "OS";
-  }
-  if (osVer <= 13) {
-    return "MIUI-V";
-  }
-  return "";
-}
+bool isLetter(char c) { return c >= 'A' && c <= 'Z'; }
 
 } // namespace
 
 namespace mitool::utils {
 
 core::Result<core::VersionData> parseVersion(std::string_view input) {
-  static const re2::RE2 kVersionPattern(
-      R"(^([A-Z]+)(\d+)\.(\d+)\.(\d+)\.(\d+)\.([A-Z])([A-Z]{2})([A-Z]{2})([A-Z]{2})(?:\.([A-Z]\d+))?$)");
-
-  if (!kVersionPattern.ok()) {
-    return std::unexpected(
-        core::Error{core::ErrorCode::ParseError,
-                    "Invalid version regex: " + kVersionPattern.error()});
-  }
-
-  core::VersionData data;
-
-  if (!re2::RE2::FullMatch(input, kVersionPattern, &data.os_name, &data.os_ver,
-                           &data.major, &data.minor, &data.patch,
-                           &data.android_l, &data.device, &data.region,
-                           &data.carrier, &data.sota)) {
+  static const std::unordered_map<std::string_view, std::string> regions = {
+      {"MI", "_global"},    {"EU", "_eea_global"}, {"RU", "_ru_global"},
+      {"TW", "_tw_global"}, {"ID", "_id_global"},  {"IN", "_in_global"},
+      {"TR", "_tr_global"}, {"JP", "_jp_global"},  {"CN", ""},
+  };
+  const auto invalid = [] {
     return std::unexpected(core::Error{
         core::ErrorCode::ParseError,
-        std::format("Unrecognized version format: '{}' (expected e.g. "
-                    "V12.0.16.0.QCDMIXM or OS2.0.3.0.PXCMIXM)",
-                    input)});
+        "Expected a version like V12.0.16.0.QCDMIXM or OS2.0.5.0.VMUMIXM"});
+  };
+  if (input.size() > 80) {
+    return invalid();
+  }
+  std::string normalized(input);
+  for (auto &ch : normalized) {
+    if (ch >= 'a' && ch <= 'z') {
+      ch -= 'a' - 'A';
+    }
+  }
+  std::string_view text(normalized);
+  if (text.starts_with("MIUI-V")) {
+    text.remove_prefix(5);
+  }
+  core::VersionData data{};
+  if (text.starts_with("OS")) {
+    data.os_name = "OS";
+  } else if (text.starts_with('V')) {
+    data.os_name = "V";
+  } else {
+    return invalid();
   }
 
-  data.region_full = detectRegion(data.region);
-  data.android_v = detectAndroidVersion(data.android_l[0]);
-
-  const std::string bv = detectBv(data.os_name, data.os_ver);
-  data.full_ver = std::format(
-      "{}{}.{}.{}.{}.{}{}{}{}", bv, data.os_ver, data.major, data.minor,
-      data.patch, data.android_l, data.device, data.region, data.carrier);
-
-  if (!data.sota.empty()) {
-    data.full_ver += "." + data.sota;
+  text.remove_prefix(data.os_name.size());
+  if (!takeNumber(text, data.os_ver) || data.os_ver == 0 ||
+      !takeNumber(text, data.major) || !takeNumber(text, data.minor) ||
+      !takeNumber(text, data.patch) || text.size() < 7 ||
+      !std::ranges::all_of(text.substr(0, 7), isLetter)) {
+    return invalid();
+  }
+  if (text.size() > 7) {
+    if (text.size() < 10 || text[7] != '.' || !isLetter(text[8]) ||
+        text.find_first_not_of("0123456789", 9) != std::string_view::npos) {
+      return invalid();
+    }
+    data.sota = text.substr(8);
   }
 
+  data.android_l = text.substr(0, 1);
+  data.device = text.substr(1, 2);
+  data.region = text.substr(3, 2);
+  data.carrier = text.substr(5, 2);
+  const auto region = regions.find(data.region);
+  if (region == regions.end()) {
+    return std::unexpected(core::Error{core::ErrorCode::ParseError,
+                                       "Unsupported region: " + data.region});
+  }
+  data.region_full = region->second;
+  if (text.front() < 'M' || text.front() > 'X') {
+    return std::unexpected(
+        core::Error{core::ErrorCode::ParseError,
+                    "Unsupported Android code: " + data.android_l});
+  }
+  data.android_v = 6 + (text.front() - 'M');
+
+  // The OTA protocol uses different prefixes from the on-device version.
+  std::string_view prefix = "MIUI-V";
+  if (data.os_name == "OS" && data.os_ver > 1) {
+    prefix = "OS";
+  } else if (data.os_name == "V" && data.os_ver > 13) {
+    prefix = "";
+  }
+  data.full_ver = std::format("{}{}.{}.{}.{}.{}", prefix, data.os_ver,
+                              data.major, data.minor, data.patch, text);
   return data;
 }
 

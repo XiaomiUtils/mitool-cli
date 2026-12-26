@@ -1,105 +1,111 @@
-name: CMake on multiple platforms
+name: Build, test and release
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [main]
+    tags: ['v*.*.*']
   pull_request:
-    branches: [ "main" ]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    runs-on: ${{ matrix.os }}
-
     strategy:
       fail-fast: false
-
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        build_type: [Release]
-        c_compiler: [gcc, clang, cl]
         include:
+          - os: ubuntu-24.04
+            cc: gcc-14
+            cxx: g++-14
+          - os: ubuntu-24.04
+            cc: clang-19
+            cxx: clang++-19
           - os: windows-latest
-            c_compiler: cl
-            c_bin: cl
-            cpp_compiler: cl
-          - os: ubuntu-latest
-            c_compiler: gcc
-            c_bin: gcc-14
-            cpp_compiler: g++-14
-          - os: ubuntu-latest
-            c_compiler: clang
-            c_bin: clang
-            cpp_compiler: clang++
-        exclude:
-          - os: windows-latest
-            c_compiler: gcc
-          - os: windows-latest
-            c_compiler: clang
-          - os: ubuntu-latest
-            c_compiler: cl
-
+            cc: cl
+            cxx: cl
+    runs-on: ${{ matrix.os }}
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build tools
+        run: python -m pip install "conan>=2,<3" "cmake>=3.30" ninja
+      - name: Set up MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Install Clang, module scanner and libc++
+        if: matrix.cc == 'clang-19'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 clang-tools-19 libc++-19-dev libc++abi-19-dev
+      - name: Install dependencies
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          conan profile detect --force
+          conan install . -of=build --build=missing -s compiler.cppstd=23 ${{ matrix.cc == 'clang-19' && '-s compiler.libcxx=libc++' || '' }}
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          "-DCMAKE_TOOLCHAIN_FILE=conan_toolchain.cmake"
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=ON
+      - name: Build
+        run: cmake --build build --parallel 3
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --no-tests=error
+      - name: Package Linux and Windows
+        if: matrix.cc != 'clang-19'
+        run: |
+          cmake --install build --prefix package
+          python scripts/package.py
+      - name: Save tested archives
+        if: matrix.cc != 'clang-19'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mitool-${{ runner.os }}
+          path: dist/*
+          if-no-files-found: error
 
-    - name: Set reusable strings
-      id: strings
-      shell: bash
-      run: |
-        echo "build-output-dir=${{ github.workspace }}/build" >> "$GITHUB_OUTPUT"
-
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.x'
-
-    - name: Install Conan
-      run: pip install conan
-
-    - name: Install Ninja (Linux)
-      if: runner.os == 'Linux'
-      run: sudo apt-get update && sudo apt-get install -y ninja-build
-
-    - name: Install Ninja (Windows)
-      if: runner.os == 'Windows'
-      run: choco install ninja -y
-
-    - name: Set up MSVC environment (Windows)
-      if: runner.os == 'Windows'
-      uses: ilammy/msvc-dev-cmd@v1
-
-    - name: Install libc++ (Linux, clang)
-      if: runner.os == 'Linux' && matrix.c_compiler == 'clang'
-      run: sudo apt-get install -y libc++-dev libc++abi-dev
-
-    - name: Download conan_provider.cmake (Linux)
-      if: runner.os == 'Linux'
-      run: >
-        curl -fsSL
-        https://raw.githubusercontent.com/conan-io/cmake-conan/develop2/conan_provider.cmake
-        -o ${{ github.workspace }}/conan_provider.cmake
-
-    - name: Download conan_provider.cmake (Windows)
-      if: runner.os == 'Windows'
-      shell: pwsh
-      run: >
-        Invoke-WebRequest
-        -Uri "https://raw.githubusercontent.com/conan-io/cmake-conan/develop2/conan_provider.cmake"
-        -OutFile "${{ github.workspace }}\conan_provider.cmake"
-
-    - name: Configure CMake
-      run: >
-        cmake -B ${{ steps.strings.outputs.build-output-dir }}
-        -G Ninja
-        ${{ matrix.c_compiler == 'clang' && '-DCMAKE_CXX_FLAGS=-stdlib=libc++' || '' }}
-        -DCMAKE_CXX_COMPILER=${{ matrix.cpp_compiler }}
-        -DCMAKE_C_COMPILER=${{ matrix.c_bin }}
-        -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
-        -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=${{ github.workspace }}/conan_provider.cmake
-        -S ${{ github.workspace }}
-
-    - name: Build
-      run: cmake --build ${{ steps.strings.outputs.build-output-dir }} --config ${{ matrix.build_type }}
-
-    - name: Test
-      working-directory: ${{ steps.strings.outputs.build-output-dir }}
-      run: ctest --build-config ${{ matrix.build_type }}
+  publish:
+    needs: build
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mitool-*
+          merge-multiple: true
+          path: dist
+      - name: Publish tested builds
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd dist
+          test -s mitool-linux-x86_64.tar.gz
+          test -s mitool-windows-x86_64.zip
+          sha256sum mitool-* > SHA256SUMS
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+            tag="$GITHUB_REF_NAME"
+            flags=(--verify-tag --generate-notes)
+          else
+            tag="dev-${GITHUB_SHA:0:12}"
+            flags=(--target "$GITHUB_SHA" --prerelease --notes "Development build from main at $GITHUB_SHA. Flashing requires real-device validation.")
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists, leaving it intact."
+            exit 0
+          fi
+          gh release create "$tag" "${flags[@]}" --title "MiTool CLI $tag" mitool-* SHA256SUMS

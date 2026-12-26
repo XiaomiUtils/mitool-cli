@@ -36,7 +36,14 @@ std::string toLower(std::string_view text) {
 
 namespace mitool::utils {
 
-core::Result<std::string> computeMd5(const std::filesystem::path &file) {
+bool isMd5(std::string_view text) {
+  return text.size() == kMd5DigestSize * 2 &&
+         text.find_first_not_of("0123456789abcdefABCDEF") ==
+             std::string_view::npos;
+}
+
+static core::Result<std::string> digestFile(const std::filesystem::path &file,
+                                            const EVP_MD *algorithm) {
   std::ifstream input(file, std::ios::binary);
   if (!input.is_open()) {
     return std::unexpected(
@@ -45,9 +52,9 @@ core::Result<std::string> computeMd5(const std::filesystem::path &file) {
   }
 
   DigestContext context(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
-  if (!context || EVP_DigestInit_ex(context.get(), EVP_md5(), nullptr) != 1) {
+  if (!context || EVP_DigestInit_ex(context.get(), algorithm, nullptr) != 1) {
     return std::unexpected(core::Error{core::ErrorCode::CryptoError,
-                                       "Failed to initialise MD5 context"});
+                                       "Failed to initialise digest context"});
   }
 
   std::array<char, kReadChunkSize> buffer;
@@ -58,7 +65,7 @@ core::Result<std::string> computeMd5(const std::filesystem::path &file) {
         EVP_DigestUpdate(context.get(), buffer.data(),
                          static_cast<std::size_t>(bytesRead)) != 1) {
       return std::unexpected(
-          core::Error{core::ErrorCode::CryptoError, "MD5 update failed"});
+          core::Error{core::ErrorCode::CryptoError, "Digest update failed"});
     }
   }
 
@@ -68,11 +75,11 @@ core::Result<std::string> computeMd5(const std::filesystem::path &file) {
         std::format("Error while reading file '{}'", file.string())});
   }
 
-  std::array<unsigned char, kMd5DigestSize> digest;
+  std::array<unsigned char, EVP_MAX_MD_SIZE> digest;
   unsigned int digestSize = 0;
   if (EVP_DigestFinal_ex(context.get(), digest.data(), &digestSize) != 1) {
-    return std::unexpected(
-        core::Error{core::ErrorCode::CryptoError, "MD5 finalisation failed"});
+    return std::unexpected(core::Error{core::ErrorCode::CryptoError,
+                                       "Digest finalisation failed"});
   }
 
   std::string hex;
@@ -83,8 +90,21 @@ core::Result<std::string> computeMd5(const std::filesystem::path &file) {
   return hex;
 }
 
+core::Result<std::string> computeSha256(const std::filesystem::path &file) {
+  return digestFile(file, EVP_sha256());
+}
+
+core::Result<std::string> computeMd5(const std::filesystem::path &file) {
+  return digestFile(file, EVP_md5());
+}
+
 core::Result<void> verifyMd5(const std::filesystem::path &file,
                              std::string_view expected) {
+  if (!isMd5(expected)) {
+    return std::unexpected(
+        core::Error{core::ErrorCode::InvalidArgument,
+                    "Expected 32 hexadecimal digits for MD5"});
+  }
   const auto actual = computeMd5(file);
   if (!actual) {
     return std::unexpected(actual.error());

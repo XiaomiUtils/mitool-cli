@@ -1,9 +1,12 @@
+#include <cstdio>
+#include <exception>
 #include <print>
 
 #include <CLI/CLI.hpp>
 
 namespace mitool::app {
 
+void registerFastbootCommand(CLI::App &app);
 void registerFindCommand(CLI::App &app);
 void registerInstallCommand(CLI::App &app);
 void registerUtilsCommand(CLI::App &app);
@@ -22,16 +25,27 @@ constexpr const char *kAsciiArt =
 } // namespace
 
 int main(int argc, char *argv[]) {
-  std::println("{}", kAsciiArt);
-
-  CLI::App app{"A simple utility for finding, downloading, and installing "
-               "firmware updates"};
+  CLI::App app{"Find, verify and sideload Xiaomi firmware"};
+  app.set_version_flag("-V,--version", "mitool " MITOOL_VERSION);
+  app.require_subcommand(1, 1);
 
   mitool::app::registerFindCommand(app);
+  mitool::app::registerFastbootCommand(app);
   mitool::app::registerInstallCommand(app);
   mitool::app::registerUtilsCommand(app);
 
-  CLI11_PARSE(app, argc, argv);
-
+  if (argc == 1) {
+    std::println("{}\n{}", kAsciiArt, app.help("mitool"));
+    return 0;
+  }
+  try {
+    argv = app.ensure_utf8(argv);
+    app.parse(argc, argv);
+  } catch (const CLI::ParseError &error) {
+    return app.exit(error);
+  } catch (const std::exception &error) {
+    std::println(stderr, "[ERROR] {}", error.what());
+    return 1;
+  }
   return 0;
 }
