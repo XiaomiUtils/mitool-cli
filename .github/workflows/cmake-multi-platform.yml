@@ -5,7 +5,7 @@ on:
     branches: [main]
     tags: ['v*.*.*']
   pull_request:
-    branches: [main]
+    branches: [main, 'feat/**']
   workflow_dispatch:
 
 permissions:
@@ -27,6 +27,8 @@ jobs:
             cc: cl
             cxx: cl
     runs-on: ${{ matrix.os }}
+    env:
+      CONAN_SETTINGS: -s compiler.cppstd=23 ${{ matrix.cc == 'clang-19' && '-s compiler.libcxx=libc++' || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -42,13 +44,32 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang-19 clang-tools-19 libc++-19-dev libc++abi-19-dev
-      - name: Install dependencies
+      - name: Detect Conan profiles
         env:
           CC: ${{ matrix.cc }}
           CXX: ${{ matrix.cxx }}
         run: |
           conan profile detect --force
-          conan install . -of=build --build=missing -s compiler.cppstd=23 ${{ matrix.cc == 'clang-19' && '-s compiler.libcxx=libc++' || '' }}
+          conan profile show ${{ env.CONAN_SETTINGS }} --format json --out-file conan-profile.json
+          conan --version > conan-version.txt
+      # Only reuse an older dependency set within the same toolchain and profiles.
+      - name: Restore Conan package archive
+        id: conan-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        env:
+          PREFIX: conan-v1-${{ matrix.os }}-${{ runner.arch }}-${{ matrix.cc }}-${{ hashFiles('conan-version.txt', 'conan-profile.json') }}-
+        with:
+          path: conan-packages.tgz
+          key: ${{ env.PREFIX }}${{ hashFiles('conanfile.py', 'conan.lock') }}
+          restore-keys: ${{ env.PREFIX }}
+      - name: Import cached packages
+        if: steps.conan-cache.outputs.cache-matched-key != ''
+        run: conan cache restore conan-packages.tgz
+      - name: Install dependencies
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: conan install . -of=build --build=missing ${{ env.CONAN_SETTINGS }}
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja
@@ -60,6 +81,20 @@ jobs:
         run: cmake --build build --parallel 3
       - name: Test
         run: ctest --test-dir build --output-on-failure --no-tests=error
+      # Resolve again after installation to skip build-only binaries (e.g. MSYS2).
+      # Include the recipes needed to resolve the graph in a fresh Conan home.
+      - name: Export tested Conan packages
+        if: steps.conan-cache.outputs.cache-hit != 'true'
+        run: |
+          conan graph info . ${{ env.CONAN_SETTINGS }} --no-remote --format json --out-file conan-graph.json
+          conan list --graph conan-graph.json --format json --out-file conan-packages.json
+          conan cache save --list conan-packages.json --no-source --file conan-packages.tgz
+      - name: Save Conan package archive
+        if: steps.conan-cache.outputs.cache-hit != 'true' && steps.conan-cache.outputs.cache-primary-key != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: conan-packages.tgz
+          key: ${{ steps.conan-cache.outputs.cache-primary-key }}
       - name: Package Linux and Windows
         if: matrix.cc != 'clang-19'
         run: |
