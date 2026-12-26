@@ -19,7 +19,7 @@ class MitoolCliConan(ConanFile):
 
     def generate(self):
         CMakeDeps(self).generate()
-        CMakeToolchain(self).generate()
+        CMakeToolchain(self, generator="Ninja").generate()
         for dep in self.dependencies.host.values():
             if dep.package_folder:
                 copy(
