@@ -1,0 +1,14 @@
+/build*/
+/CMakeUserPresets.json
+/rom_downloads/
+/.cache/
+/compile_commands.json
+__pycache__/
+
+/downloads/
+/tools/adb/
+/logs/
+/.mitool-*/
+
+/package/
+/dist/

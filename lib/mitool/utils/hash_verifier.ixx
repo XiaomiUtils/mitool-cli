@@ -10,6 +10,10 @@ import mitool.core.error;
 
 export namespace mitool::utils {
 
+bool isMd5(std::string_view text);
+
+core::Result<std::string> computeSha256(const std::filesystem::path &file);
+
 // Returns the file's MD5 as a lowercase hex string.
 core::Result<std::string> computeMd5(const std::filesystem::path &file);
 
