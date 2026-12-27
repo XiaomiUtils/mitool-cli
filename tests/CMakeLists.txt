@@ -11,6 +11,11 @@ set_target_properties(fake_adb PROPERTIES
   OUTPUT_NAME adb
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures")
 
+add_executable(library_client library_client.cc)
+target_link_libraries(library_client PRIVATE mitool_lib)
+add_test(NAME library_io COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_library.py
+  $<TARGET_FILE:library_client> $<TARGET_FILE_DIR:fake_adb>)
+
 add_test(NAME cli COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_cli.py
   $<TARGET_FILE:mitool> $<TARGET_FILE_DIR:fake_adb>)
 find_program(OPENSSL_CLI openssl)

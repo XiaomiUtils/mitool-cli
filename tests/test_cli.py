@@ -234,6 +234,11 @@ class CliTests(Sandbox):
         self.cli(*self.install, "--execute", "--serial", "missing", error=True)
         self.assertEqual(set(self.log.read_text().splitlines()), {"devices"})
 
+    def test_unavailable_cli_log_stops_before_transfer(self):
+        (self.root / "logs").write_text("occupied")
+        self.assertIn("Cannot create logs directory", self.cli(*self.send, error=True))
+        self.assertFalse(self.log.exists())
+
     def test_adb_transfer(self):
         self.env["TEST_DEVICES"] = "ABC\tsideload\nDEF\tdevice"
         self.assertIn("Transfer finished", self.cli(*self.send))
@@ -241,8 +246,16 @@ class CliTests(Sandbox):
             self.log.read_text().splitlines(),
             ["devices", f"-s\tABC\tsideload\t{self.rom}"],
         )
-        self.env["TEST_ADB_FAIL"] = "1"
-        self.assertIn("17", self.cli(*self.send, error=True))
+        self.env.update(TEST_ADB_FAIL="1", TEST_ADB_OUTPUT="1")
+        error = self.cli(*self.send, error=True)
+        self.assertIn("17", error)
+        self.assertIn("Installation log:", error)
+        self.assertIn("transfer-out", error)
+        self.assertIn("transfer-err", error)
+        logs = "".join(p.read_text() for p in (self.root / "logs").glob("*.log"))
+        self.assertIn("transfer-out", logs)
+        self.assertIn("transfer-err", logs)
+        self.assertNotIn("DEF\tdevice", logs)
 
 
 if __name__ == "__main__":

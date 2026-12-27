@@ -15,6 +15,7 @@
 #include <CLI/CLI.hpp>
 #include <nlohmann/json.hpp>
 
+import mitool.app.service_io;
 import mitool.core.error;
 import mitool.core.types;
 import mitool.services.firmware;
@@ -74,7 +75,8 @@ std::string downloadUpdate(const mitool::core::UpdateInfo &info,
 
 void runFind(FindOptions options) {
   if (options.connected) {
-    const auto build = mitool::services::readDeviceBuild(options.serial);
+    const auto build = mitool::services::readDeviceBuild(
+        options.serial, mitool::app::terminalCallbacks());
     if (!build) {
       throw std::runtime_error(build.error().message);
     }

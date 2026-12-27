@@ -1,7 +1,6 @@
 module;
 
 #include <filesystem>
-#include <iosfwd>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -9,6 +8,7 @@ module;
 export module mitool.services.adb;
 
 import mitool.core.error;
+export import mitool.services.events;
 
 export namespace mitool::services {
 
@@ -22,10 +22,15 @@ struct DeviceBuild {
   std::string version;
 };
 
-core::Result<std::vector<AdbDevice>> listDevices(std::ostream *log = nullptr);
-core::Result<void> checkSideload(std::string_view serial, std::ostream &log);
-core::Result<DeviceBuild> readDeviceBuild(std::string_view serial = {});
+core::Result<std::vector<AdbDevice>>
+listDevices(const ServiceCallbacks &callbacks = {});
+core::Result<void> checkSideload(std::string_view serial,
+                                 const ServiceCallbacks &callbacks = {});
+core::Result<DeviceBuild>
+readDeviceBuild(std::string_view serial = {},
+                const ServiceCallbacks &callbacks = {});
 core::Result<void> sideload(const std::filesystem::path &file,
-                            std::string_view serial, std::ostream &log);
+                            std::string_view serial,
+                            const ServiceCallbacks &callbacks = {});
 
 } // namespace mitool::services

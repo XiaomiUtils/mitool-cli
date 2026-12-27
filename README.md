@@ -147,6 +147,29 @@ output and error messages also appear in the terminal. Check logs for device
 identifiers and paths before sharing them. MiTool reports a nonzero exit on
 transfer, authorization or script failure.
 
+### Embedding mitool_lib
+
+Link the CMake target `mitool_lib` and import `mitool.services.install` and
+`mitool.core.error`. The caller handles user consent, console output and log
+files. Calling `installFirmware(request)` returns a `core::Result<void>`
+without opening a log or prompting for input.
+
+Pass a `ServiceCallbacks` object as the second argument to receive events.
+Callbacks run synchronously on the calling thread for the duration of the
+operation. A GUI can run the operation on a worker thread.
+
+- `onMessage(kind, text)` receives diagnostics and chunks of tool output.
+  Copy the string view before queuing it for another thread.
+- `onTransfer(progress)` reports each Xiaomi sideload block. Recovery can
+  request blocks repeatedly, so bytes sent can exceed the file size.
+- `onReconnect()` must be supplied when `request.reconnect` is true. Return
+  true to continue after re-entry into Mi Assistant. Returning false or
+  throwing stops the operation before the transfer.
+
+Message and progress callbacks are optional. Exceptions from these observers
+are ignored so a display failure cannot interrupt a device write.
+The ADB and process APIs also accept callbacks in place of log streams.
+
 ## Releases
 
 A push to `main` publishes a `dev-<short SHA>` prerelease after all build

@@ -278,6 +278,10 @@ class OtaTests(Sandbox):
         self.assertEqual(self.server.query["options"], {"zone": 2})
         self.assertEqual(self.server.query["sn"], "private-serial")
         self.server.ota = {"PkgRom": {"Validate": "server-token"}}
+        cancelled = self.cli(*args, "--reconnect", stdin="", error=True)
+        self.assertIn("press Enter", cancelled)
+        self.assertIn("Reconnect cancelled", cancelled)
+        self.assertIsNone(assistant.service)
         self.cli(*args, "--mode", "xiaomi", "--reconnect", stdin="\n")
         self.assertEqual(
             assistant.service, f"sideload-host:{len(raw)}:65536:server-token:0".encode()
