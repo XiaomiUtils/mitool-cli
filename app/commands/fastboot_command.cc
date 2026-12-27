@@ -12,6 +12,7 @@
 #include <CLI/CLI.hpp>
 #include <nlohmann/json.hpp>
 
+import mitool.app.service_io;
 import mitool.core.error;
 import mitool.services.firmware;
 import mitool.services.install;
@@ -92,9 +93,7 @@ void fastboot(FastbootOptions options) {
       request.mode = services::InstallMode::Fastboot;
       request.serial = options.serial;
       request.wipeData = options.wipe;
-      auto status = services::installFirmware(request);
-      if (!status)
-        throw std::runtime_error(status.error().message);
+      installWithLog(request);
       std::println("flash_all completed. Check the device.");
     }
   }

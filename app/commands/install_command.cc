@@ -7,6 +7,7 @@
 #include "options.h"
 #include <CLI/CLI.hpp>
 
+import mitool.app.service_io;
 import mitool.core.error;
 import mitool.services.adb;
 import mitool.services.install;
@@ -25,10 +26,7 @@ void runInstall(InstallOptions &options) {
   auto &request = options.request;
   request.firmware_path = mitool::app::fromUtf8(options.file);
   if (options.execute) {
-    auto result = mitool::services::installFirmware(request);
-    if (!result) {
-      throw std::runtime_error(result.error().message);
-    }
+    mitool::app::installWithLog(request);
     std::println(
         "Transfer finished. Check the installation result on the device.");
     return;
@@ -52,7 +50,8 @@ void runInstall(InstallOptions &options) {
 }
 
 void runDevices() {
-  const auto devices = mitool::services::listDevices();
+  const auto devices =
+      mitool::services::listDevices(mitool::app::terminalCallbacks());
   if (!devices) {
     throw std::runtime_error(devices.error().message);
   }

@@ -3,11 +3,9 @@ module;
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <expected>
 #include <filesystem>
 #include <format>
-#include <ostream>
 #include <string>
 #include <string_view>
 #include <uv.h>
@@ -33,6 +31,7 @@ struct Process {
   std::array<char, 16384> buffer{};
   std::string result;
   const Command *command{};
+  const ServiceCallbacks *callbacks{};
   std::int64_t status = -1;
   int signal = 0;
   int error = 0;
@@ -79,17 +78,16 @@ struct Process {
     try {
       const bool stdoutPipe =
           stream == reinterpret_cast<uv_stream_t *>(&self.output);
-      if (self.command->log && (!self.command->query || !stdoutPipe))
-        self.command->log->write(buf->base, count).flush();
+      const std::string_view chunk(buf->base, static_cast<std::size_t>(count));
       if (self.command->query && (stdoutPipe || self.command->includeStderr)) {
-        if (self.result.size() + count > 65536) {
+        if (self.result.size() + chunk.size() > 65536) {
           self.stop(UV_ENOBUFS);
           return;
         }
-        self.result.append(buf->base, count);
+        self.result.append(chunk);
       } else {
-        std::fwrite(buf->base, 1, count, stderr);
-        std::fflush(stderr);
+        self.callbacks->message(chunk, stdoutPipe ? MessageKind::ToolStdout
+                                                  : MessageKind::ToolStderr);
       }
     } catch (...) {
       self.stop(UV_EIO);
@@ -138,12 +136,14 @@ std::vector<char *> pointers(std::vector<std::string> &strings) {
 } // namespace
 
 namespace mitool::services {
-core::Result<std::string> runCommand(const Command &cmd) {
+core::Result<std::string> runCommand(const Command &cmd,
+                                     const ServiceCallbacks &callbacks) {
   Process proc;
   if (int rc = uv_loop_init(&proc.loop); rc < 0)
     return failure(uv_strerror(rc));
   proc.initialized = true;
   proc.command = &cmd;
+  proc.callbacks = &callbacks;
   proc.loop.data = &proc;
   uv_stdio_container_t io[3]{};
   for (int i = 1; i <= 2; ++i) {
@@ -179,10 +179,8 @@ core::Result<std::string> runCommand(const Command &cmd) {
     self.signal = signal;
     uv_close(reinterpret_cast<uv_handle_t *>(child), nullptr);
   };
-  if (cmd.log)
-    *cmd.log << "Starting " << args.front() << ' '
-             << (args.size() > 1 ? args[1] : "") << '\n'
-             << std::flush;
+  callbacks.message(std::format("Starting {} {}\n", args.front(),
+                                args.size() > 1 ? args[1] : ""));
   int rc = uv_spawn(&proc.loop, &proc.child, &opts);
   if (rc < 0)
     return failure("Cannot start " + args[0] + ": " + uv_strerror(rc));

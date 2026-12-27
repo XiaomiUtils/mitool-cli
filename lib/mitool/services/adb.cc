@@ -9,8 +9,6 @@ module;
 #include <utility>
 #include <vector>
 
-#include <ostream>
-
 module mitool.services.adb;
 
 import mitool.core.error;
@@ -23,23 +21,25 @@ using mitool::core::Error;
 using mitool::core::ErrorCode;
 using mitool::core::Result;
 using mitool::services::AdbDevice;
+using mitool::services::ServiceCallbacks;
 
 std::unexpected<Error> adbError(std::string message) {
   return std::unexpected(Error{ErrorCode::DeviceError, std::move(message)});
 }
 
 Result<std::string> runAdb(std::vector<std::string> args,
-                           std::ostream *log = nullptr, bool query = true) {
+                           const ServiceCallbacks &callbacks,
+                           bool query = true) {
   using namespace mitool::services;
   const auto adb = ensureTool(Tool::Adb);
   if (!adb)
     return std::unexpected(adb.error());
-  return runCommand({*adb, std::move(args), log, query});
+  return runCommand({*adb, std::move(args), query}, callbacks);
 }
 
 Result<AdbDevice> selectDevice(std::string_view serial, std::string_view state,
-                               std::ostream *log = nullptr) {
-  const auto devices = mitool::services::listDevices(log);
+                               const ServiceCallbacks &callbacks) {
+  const auto devices = mitool::services::listDevices(callbacks);
   if (!devices) {
     return std::unexpected(devices.error());
   }
@@ -49,13 +49,13 @@ Result<AdbDevice> selectDevice(std::string_view serial, std::string_view state,
       continue;
     }
     if (selected) {
-      return adbError("Multiple devices found. Specify a unique --serial.");
+      return adbError(
+          "Multiple devices found. Specify a unique device serial.");
     }
     selected = &device;
   }
   if (!selected) {
-    return adbError(
-        "ADB device not found. Run 'mitool devices' to check the connection.");
+    return adbError("ADB device not found. Check the connection.");
   }
   if (selected->state != state) {
     return adbError(std::format("Device '{}' is '{}', expected '{}'.",
@@ -68,8 +68,9 @@ Result<AdbDevice> selectDevice(std::string_view serial, std::string_view state,
 
 namespace mitool::services {
 
-core::Result<std::vector<AdbDevice>> listDevices(std::ostream *log) {
-  const auto response = runAdb({"devices"}, log);
+core::Result<std::vector<AdbDevice>>
+listDevices(const ServiceCallbacks &callbacks) {
+  const auto response = runAdb({"devices"}, callbacks);
   if (!response) {
     return std::unexpected(response.error());
   }
@@ -89,13 +90,14 @@ core::Result<std::vector<AdbDevice>> listDevices(std::ostream *log) {
   return devices;
 }
 
-core::Result<DeviceBuild> readDeviceBuild(std::string_view serial) {
-  const auto device = selectDevice(serial, "device");
+core::Result<DeviceBuild> readDeviceBuild(std::string_view serial,
+                                          const ServiceCallbacks &callbacks) {
+  const auto device = selectDevice(serial, "device", callbacks);
   if (!device) {
     return std::unexpected(device.error());
   }
   auto get = [&](const char *name) {
-    return runAdb({"-s", device->serial, "shell", "getprop", name});
+    return runAdb({"-s", device->serial, "shell", "getprop", name}, callbacks);
   };
   auto code = get("ro.product.device");
   if (!code) {
@@ -108,23 +110,25 @@ core::Result<DeviceBuild> readDeviceBuild(std::string_view serial) {
   return DeviceBuild{*code, *version};
 }
 
-core::Result<void> checkSideload(std::string_view serial, std::ostream &log) {
+core::Result<void> checkSideload(std::string_view serial,
+                                 const ServiceCallbacks &callbacks) {
   if (serial.empty())
     return adbError("Specify a device serial.");
-  auto device = selectDevice(serial, "sideload", &log);
+  auto device = selectDevice(serial, "sideload", callbacks);
   if (!device)
     return std::unexpected(device.error());
   return {};
 }
 
 core::Result<void> sideload(const std::filesystem::path &file,
-                            std::string_view serial, std::ostream &log) {
-  auto ready = checkSideload(serial, log);
+                            std::string_view serial,
+                            const ServiceCallbacks &callbacks) {
+  auto ready = checkSideload(serial, callbacks);
   if (!ready)
     return ready;
   const auto sent = runAdb({"-s", std::string(serial), "sideload",
                             utf8Path(std::filesystem::absolute(file))},
-                           &log, false);
+                           callbacks, false);
   if (!sent)
     return std::unexpected(sent.error());
   return {};
