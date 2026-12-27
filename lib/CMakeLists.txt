@@ -6,6 +6,7 @@ target_sources(mitool_lib
     mitool/core/error.ixx
     mitool/core/types.ixx
 
+    mitool/services/events.ixx
     mitool/services/tools.ixx
     mitool/services/process.ixx
     mitool/services/xiaomi.ixx

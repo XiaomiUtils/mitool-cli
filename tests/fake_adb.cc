@@ -37,6 +37,10 @@ int main(int argc, char **argv) {
       }
     }
     if (argc == 5 && argv[3] == "sideload"sv) {
+      if (std::getenv("TEST_ADB_OUTPUT")) {
+        std::cout << "transfer-out\n";
+        std::cerr << "transfer-err\n";
+      }
       return std::getenv("TEST_ADB_FAIL") ? 17 : 0;
     }
   }

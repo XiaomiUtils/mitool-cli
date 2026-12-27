@@ -10,7 +10,6 @@ module;
 #include <filesystem>
 #include <format>
 #include <fstream>
-#include <iostream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -198,9 +197,10 @@ public:
   }
 };
 
-RecoveryIdentity identity(const std::string &serial, std::ostream &log) {
+RecoveryIdentity identity(const std::string &serial,
+                          const ServiceCallbacks &callbacks) {
   const auto get = [&](const char *name) {
-    log << "Reading " << name << '\n' << std::flush;
+    callbacks.message(std::format("Reading {}\n", name));
     Channel channel;
     channel.open(serial, name);
     return channel.property();
@@ -221,14 +221,16 @@ RecoveryIdentity identity(const std::string &serial, std::ostream &log) {
 }
 
 void transfer(const std::filesystem::path &file, const std::string &serial,
-              const std::string &validation, std::ostream &log) {
+              const std::string &validation,
+              const ServiceCallbacks &callbacks) {
   std::ifstream input(file, std::ios::binary);
   const auto size = std::filesystem::file_size(file);
   if (!input || !size)
     throw std::runtime_error("Cannot read sideload package");
   std::array<char, 65536> block;
   Channel channel;
-  log << "Opening Xiaomi sideload-host (" << size << " bytes)\n" << std::flush;
+  callbacks.message(
+      std::format("Opening Xiaomi sideload-host ({} bytes)\n", size));
   channel.open(
       serial,
       std::format("sideload-host:{}:{}:{}:0", size, block.size(), validation),
@@ -242,7 +244,8 @@ void transfer(const std::filesystem::path &file, const std::string &serial,
       throw std::runtime_error("Recovery reported FAILFAIL");
     if (message.find_first_not_of("0123456789") != message.npos)
       throw std::runtime_error("Unexpected sideload status from recovery");
-    const auto offset = std::uint64_t(number(message)) * block.size();
+    const auto index = number(message);
+    const auto offset = std::uint64_t(index) * block.size();
     if (offset >= size)
       throw std::runtime_error("Recovery requested a block past EOF");
     const auto length = std::min<std::uint64_t>(block.size(), size - offset);
@@ -251,13 +254,10 @@ void transfer(const std::filesystem::path &file, const std::string &serial,
       throw std::runtime_error("Cannot read requested firmware block");
     channel.write({block.data(), static_cast<std::size_t>(length)});
     total += length;
-    if (total % (16 * 1024 * 1024) == 0) {
-      std::cerr << "\rSent " << total / (1024 * 1024) << " MiB" << std::flush;
-      log << "Sent " << total << " bytes, last block " << message << '\n';
-    }
+    callbacks.transferred({total, size, index});
   }
-  log << "Transfer complete, " << total << " bytes requested\n";
-  std::cerr << '\n';
+  callbacks.message(
+      std::format("Transfer complete, {} bytes requested\n", total));
 }
 } // namespace
 
@@ -265,14 +265,17 @@ namespace mitool::services {
 core::Result<void> xiaomiSideload(const std::filesystem::path &file,
                                   const std::string &serial,
                                   const std::string &targets, bool reconnect,
-                                  std::ostream &log) {
+                                  const ServiceCallbacks &callbacks) {
+  if (reconnect && !callbacks.onReconnect)
+    return std::unexpected(core::Error{core::ErrorCode::InvalidArgument,
+                                       "Reconnection requires a callback"});
   try {
 #ifdef _WIN32
     Network network;
 #endif
-    if (auto ready = checkSideload(serial, log); !ready)
+    if (auto ready = checkSideload(serial, callbacks); !ready)
       return ready;
-    const auto phone = identity(serial, log);
+    const auto phone = identity(serial, callbacks);
     if (!targets.empty()) {
       bool match = false;
       std::istringstream names(targets);
@@ -284,29 +287,29 @@ core::Result<void> xiaomiSideload(const std::filesystem::path &file,
         throw std::runtime_error(
             "Mi Assistant device does not match OTA metadata");
     }
-    log << "Hashing package for " << phone.device << " running "
-        << phone.version << '\n'
-        << std::flush;
+    callbacks.message(std::format("Hashing package for {} running {}\n",
+                                  phone.device, phone.version));
     auto digest = utils::computeMd5(file);
     if (!digest)
       return std::unexpected(digest.error());
-    log << "Requesting package authorization from Xiaomi, MD5 " << *digest
-        << '\n'
-        << std::flush;
+    callbacks.message(std::format(
+        "Requesting package authorization from Xiaomi, MD5 {}\n", *digest));
     auto validation = requestValidation(phone, *digest);
     if (!validation)
       return std::unexpected(validation.error());
     if (reconnect) {
-      std::cerr
-          << "Re-enter Mi Assistant on the same device, then press Enter. "
-          << std::flush;
-      std::string line;
-      if (!std::getline(std::cin, line))
+      bool confirmed;
+      try {
+        confirmed = callbacks.onReconnect();
+      } catch (...) {
+        throw std::runtime_error("Reconnect callback failed");
+      }
+      if (!confirmed)
         throw std::runtime_error("Reconnect cancelled");
     }
-    if (auto ready = checkSideload(serial, log); !ready)
+    if (auto ready = checkSideload(serial, callbacks); !ready)
       return ready;
-    transfer(file, serial, *validation, log);
+    transfer(file, serial, *validation, callbacks);
     return {};
   } catch (const std::exception &e) {
     return std::unexpected(core::Error{core::ErrorCode::DeviceError, e.what()});

@@ -7,6 +7,8 @@ target_sources(mitool
     commands/find_command.cc
     commands/install_command.cc
     commands/utils_command.cc
+  PRIVATE FILE_SET cli_modules TYPE CXX_MODULES FILES
+    commands/service_io.ixx
 )
 
 target_link_libraries(mitool

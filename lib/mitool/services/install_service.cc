@@ -1,13 +1,10 @@
 module;
 
 #include <array>
-#include <chrono>
 #include <cstdlib>
 #include <expected>
 #include <filesystem>
 #include <format>
-#include <fstream>
-#include <iostream>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -176,7 +173,8 @@ core::Result<PackageInfo> inspectFirmware(const InstallRequest &request) {
   if (request.mode != InstallMode::Auto && request.mode != info->mode &&
       !(request.mode == InstallMode::Xiaomi &&
         info->mode == InstallMode::Recovery)) {
-    return invalid("Package format does not match --mode");
+    return invalid(
+        "Package format does not match the selected installation mode");
   }
   if (!request.device.empty()) {
     std::istringstream devices(info->devices);
@@ -186,7 +184,7 @@ core::Result<PackageInfo> inspectFirmware(const InstallRequest &request) {
         return info;
       }
     }
-    return invalid("OTA metadata does not list the requested --device");
+    return invalid("OTA metadata does not list the requested device");
   }
   return info;
 }
@@ -195,16 +193,16 @@ namespace {
 namespace fs = std::filesystem;
 
 core::Result<void> flashFastboot(const InstallRequest &request,
-                                 std::ostream &log) {
+                                 const ServiceCallbacks &callbacks) {
   if (!request.wipeData)
-    return invalid("flash_all erases device data. Back up first and add "
-                   "--wipe-data to confirm.");
+    return invalid("flash_all erases device data and requires explicit wipe "
+                   "confirmation.");
   if (request.serial.starts_with('-') ||
       request.serial.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLM"
                                        "NOPQRSTUVWXYZ0123456789._:-") !=
           std::string::npos)
     return invalid("Invalid Fastboot serial");
-  log << "Extracting Fastboot package\n" << std::flush;
+  callbacks.message("Extracting Fastboot package\n");
   StagingDirectory stage(fs::current_path());
   auto unpack = stage.unpack(request.firmware_path, false);
   if (!unpack)
@@ -235,7 +233,7 @@ core::Result<void> flashFastboot(const InstallRequest &request,
   const auto tool = ensureTool(Tool::Fastboot);
   if (!tool)
     return std::unexpected(tool.error());
-  const auto devices = runCommand({*tool, {"devices"}, &log});
+  const auto devices = runCommand({*tool, {"devices"}}, callbacks);
   if (!devices)
     return std::unexpected(devices.error());
   std::istringstream rows(*devices);
@@ -248,9 +246,9 @@ core::Result<void> flashFastboot(const InstallRequest &request,
   // getvar is written to stderr by some platform-tools releases.
   const auto folder = utf8Path(directory.filename());
   if (folder.contains("_images_")) {
-    Command query{*tool, {"-s", request.serial, "getvar", "product"}, &log};
+    Command query{*tool, {"-s", request.serial, "getvar", "product"}};
     query.includeStderr = true;
-    const auto product = runCommand(query);
+    const auto product = runCommand(query, callbacks);
     if (!product)
       return std::unexpected(product.error());
     std::istringstream lines(*product);
@@ -262,43 +260,50 @@ core::Result<void> flashFastboot(const InstallRequest &request,
         break;
       }
     }
-    log << "Fastboot product: " << code << '\n';
+    callbacks.message(std::format("Fastboot product: {}\n", code));
     if (code.empty() || !folder.starts_with(code + "_"))
       return invalid(
           "Fastboot product does not match the Xiaomi package directory");
   }
-  log << "Running " << script << " in " << utf8Path(directory) << '\n'
-      << std::flush;
+  callbacks.message(
+      std::format("Running {} in {}\n", script, utf8Path(directory)));
 #ifdef _WIN32
   const auto *systemRoot = std::getenv("SystemRoot");
   if (!systemRoot)
     return invalid("Missing Windows SystemRoot");
   const auto shell = fs::path(systemRoot) / "System32" / "cmd.exe";
-  Command command{shell,         {"/d", "/c", script, "-s", request.serial},
-                  &log,          false,
-                  directory,     tool->parent_path(),
+  Command command{shell,
+                  {"/d", "/c", script, "-s", request.serial},
+                  false,
+                  directory,
+                  tool->parent_path(),
                   request.serial};
 #else
-  Command command{"/bin/bash",   {"./flash_all.sh", "-s", request.serial},
-                  &log,          false,
-                  directory,     tool->parent_path(),
+  Command command{"/bin/bash",
+                  {"./flash_all.sh", "-s", request.serial},
+                  false,
+                  directory,
+                  tool->parent_path(),
                   request.serial};
 #endif
-  auto result = runCommand(command);
+  auto result = runCommand(command, callbacks);
   if (!result)
     return std::unexpected(result.error());
   return {};
 }
 
-core::Result<void> execute(const InstallRequest &request, std::ostream &log) {
+core::Result<void> execute(const InstallRequest &request,
+                           const ServiceCallbacks &callbacks) {
   if (request.serial.empty())
     return invalid("Missing target serial");
-  log << "Package: " << utf8Path(request.firmware_path) << '\n' << std::flush;
+  callbacks.message(
+      std::format("Package: {}\n", utf8Path(request.firmware_path)));
   // Avoid decompressing a multi-gigabyte TGZ twice when Fastboot was explicit.
   if (request.mode == InstallMode::Fastboot ||
       (request.mode == InstallMode::Auto && request.wipeData)) {
     if (request.reconnect || !request.device.empty())
-      return invalid("--reconnect and --device require a recovery ZIP");
+      return invalid(
+          "Reconnection and metadata device checks require a recovery ZIP");
     if (!fs::is_regular_file(request.firmware_path))
       return invalid("Expected a regular Fastboot archive");
     if (!request.expected_md5.empty()) {
@@ -307,56 +312,34 @@ core::Result<void> execute(const InstallRequest &request, std::ostream &log) {
           !verified)
         return verified;
     }
-    return flashFastboot(request, log);
+    return flashFastboot(request, callbacks);
   }
   const auto info = inspectFirmware(request);
   if (!info)
     return std::unexpected(info.error());
   if (info->mode == InstallMode::Fastboot) {
     if (request.reconnect)
-      return invalid("--reconnect requires Xiaomi recovery");
-    return flashFastboot(request, log);
+      return invalid("Reconnection requires Xiaomi recovery");
+    return flashFastboot(request, callbacks);
   }
   if (request.wipeData)
-    return invalid("--wipe-data is only valid for Fastboot");
+    return invalid("Data wipe is only valid for Fastboot");
   if (request.mode == InstallMode::Recovery) {
     if (request.reconnect)
-      return invalid("--reconnect requires Xiaomi recovery");
-    return sideload(request.firmware_path, request.serial, log);
+      return invalid("Reconnection requires Xiaomi recovery");
+    return sideload(request.firmware_path, request.serial, callbacks);
   }
   return xiaomiSideload(request.firmware_path, request.serial, info->devices,
-                        request.reconnect, log);
+                        request.reconnect, callbacks);
 }
 } // namespace
 
-core::Result<void> installFirmware(const InstallRequest &request) {
-  std::error_code ec;
-  fs::create_directories("logs", ec);
-  if (ec)
-    return invalid("Cannot create logs directory: " + ec.message());
-  const auto stamp =
-      std::chrono::system_clock::now().time_since_epoch().count();
-  const auto path = std::format("logs/install-{}.log", stamp);
-  std::ofstream log(path, std::ios::noreplace);
-  if (!log)
-    return invalid("Cannot open installation log: " + path);
-  std::cerr << "Installation log: " << path << '\n';
-  core::Result<void> result;
+core::Result<void> installFirmware(const InstallRequest &request,
+                                   const ServiceCallbacks &callbacks) {
   try {
-    result = execute(request, log);
+    return execute(request, callbacks);
   } catch (const std::exception &error) {
-    result =
-        std::unexpected(core::Error{core::ErrorCode::IoError, error.what()});
+    return std::unexpected(core::Error{core::ErrorCode::IoError, error.what()});
   }
-  if (!result) {
-    log << "\nERROR: " << result.error().message << '\n';
-    result.error().message += " (see " + path + ")";
-  } else {
-    log << "\nCommand completed. Check the device for the final result.\n";
-  }
-  log.flush();
-  if (!log)
-    std::cerr << "Warning: could not finish writing " << path << '\n';
-  return result;
 }
 } // namespace mitool::services

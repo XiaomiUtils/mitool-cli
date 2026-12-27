@@ -6,6 +6,7 @@ module;
 export module mitool.services.install;
 
 import mitool.core.error;
+export import mitool.services.events;
 
 export namespace mitool::services {
 
@@ -31,7 +32,8 @@ struct PackageInfo {
 // signatures.
 core::Result<PackageInfo> inspectFirmware(const InstallRequest &request);
 
-// Execute only after explicit CLI consent. Every attempt has a diagnostic log.
-core::Result<void> installFirmware(const InstallRequest &request);
+// The caller obtains consent and controls reporting.
+core::Result<void> installFirmware(const InstallRequest &request,
+                                   const ServiceCallbacks &callbacks = {});
 
 } // namespace mitool::services
