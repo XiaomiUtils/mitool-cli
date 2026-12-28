@@ -22,6 +22,8 @@ def main():
         )
     for doc in ("LICENSE", "README.md"):
         shutil.copy2(doc, root)
+    for directory in ("docs", "assets"):
+        shutil.copytree(directory, root / directory, dirs_exist_ok=True)
     shutil.copytree("build/licenses", root / "licenses", dirs_exist_ok=True)
     Path("dist").mkdir(exist_ok=True)
     print(shutil.make_archive(f"dist/{name}", fmt, root_dir=root))
